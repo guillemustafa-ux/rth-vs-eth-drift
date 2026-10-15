@@ -46,9 +46,9 @@ bool cmeRth = rthMode == "CME RTH (us_regular)"
 // requests stay valid.
 string baseId = standard ? syminfo.tickerid : ticker.standard(syminfo.tickerid)
 // The manual says a session name such as "us_regular" can be passed to ticker.modify's session, and that a
-// named session the symbol lacks falls back to its default session. CME group futures name their sessions
-// "regular" (the full electronic session, their default) and "us_regular" (RTH), so session.extended falls
-// back to the full session there.
+// named session the symbol lacks falls back to its default session. By the manual most US futures name their
+// sessions "regular" (the full electronic session, their default) and "us_regular" (RTH), so session.extended
+// is expected to fall back to the full session there.
 string rthId = ticker.modify(baseId, cmeRth ? "us_regular" : session.regular)
 string ethId = ticker.modify(baseId, session.extended)
 
