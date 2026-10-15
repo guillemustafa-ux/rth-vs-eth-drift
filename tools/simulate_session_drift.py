@@ -19,7 +19,9 @@ requested context's bars: SMA and EMA of the close (ta.ema seeds with the first 
 RSI of the close (Wilder's smoothing, ta.rma seeded with the simple average of the first `length` values), ATR
 (ta.rma of the true range; the first bar's true range is high - low) and a VWAP of hlc3 that restarts on the
 first bar of each day of that request (session.isfirstbar: 09:30 in the regular request, 04:00 in the extended
-one). Each request also returns the open time of the day's regular session (session.isfirstbar_regular).
+one). The regular request also returns the open time of its day's session: in the default mode the first
+regular bar of the day (session.isfirstbar_regular); in the CME RTH mode the first bar of the request's day
+(session.isfirstbar), because the manual says session.isfirstbar_regular is always false under a subsession.
 
 Merge on the chart (a model of gaps = barmerge.gaps_on): on a chart bar opening at T, after a chart bar that
 opened at P, a request returns its latest bar that opened in (P, T], or nothing. Whatever the real merge rule
@@ -30,9 +32,13 @@ the regular close (in points for the RSI), the signal side is the close against 
 regular open.
 
 Scenarios: (a) extended bars on an ETH chart, (b) the same requests on an RTH chart, (c) a symbol with no
-extended bars, where both requests return the same bars, and (d) 1-hour bars, where the extended bars start on
-the hour from 04:00 and the regular bars at 09:30, so no bar time is shared. The checks print PASS or FAIL;
-the last line counts the failures, and the exit code is 1 when one fails.
+extended bars, where both requests return the same bars, (d) 1-hour bars, where the extended bars start on
+the hour from 04:00 and the regular bars at 09:30, so no bar time is shared, and (e) CME group futures in
+Central Time: a full electronic session from 17:00 the evening before to 16:00 (92 bars), which is their
+default session, with the "us_regular" RTH subsession from 08:30 to 15:15 (27 bars). In the default mode both
+requests return the full session (session.extended falls back to the default); in the CME RTH mode the regular
+request returns the subsession. The checks print PASS or FAIL; the last line counts the failures, and the exit
+code is 1 when one fails.
 """
 
 import math
@@ -51,6 +57,10 @@ RSI_LEN = 14
 SIGMA = 0.002  # standard deviation of a bar's log return
 STEPS = 6  # intrabar steps that build the high and the low
 FIRST_HOUR = 60  # minutes after the regular open that count as the first hour
+CME_START = -7 * 60  # 17:00 CT the evening before, in minutes from the trading day's midnight
+CME_RTH_START = 8 * 60 + 30  # 08:30 CT
+CME_RTH_END = 15 * 60 + 15  # 15:15 CT
+CME_END = 16 * 60  # 16:00 CT
 INDICATORS = ["SMA", "EMA", "RSI", "ATR", "VWAP"]
 
 FAILURES = []
@@ -64,10 +74,12 @@ def check(name, ok):
 
 
 class Bar:
-    """One bar: open time in minutes from day 0 00:00, OHLCV and whether it belongs to the regular session."""
+    """One bar: open time in minutes from day 0 00:00, OHLCV, whether it belongs to the regular session, and its
+    trading day (the calendar day unless given: a CME evening bar belongs to the next trading day)."""
 
-    def __init__(self, t, o, h, l, c, v, regular):
+    def __init__(self, t, o, h, l, c, v, regular, day=None):
         self.t, self.o, self.h, self.l, self.c, self.v, self.regular = t, o, h, l, c, v, regular
+        self.day = t // 1440 if day is None else day
 
     def key(self):
         return (self.t, self.o, self.h, self.l, self.c, self.v)
@@ -92,6 +104,28 @@ def make_days(seed):
             else:
                 v = 60.0 * math.exp(0.5 * rng.gauss(0.0, 1.0))
             bars.append(Bar(d * 1440 + m, o, max(path), min(path), price, v, regular))
+    return bars
+
+
+def make_cme_days(seed):
+    """CME-like trading days in Central Time: 17:00 the evening before to 16:00, RTH 08:30-15:15."""
+    rng = random.Random(seed)
+    price = 100.0
+    bars = []
+    for d in range(DAYS):
+        for m in range(CME_START, CME_END, BAR_MIN):
+            regular = CME_RTH_START <= m < CME_RTH_END
+            o = price
+            path = [o]
+            for _ in range(STEPS):
+                price *= math.exp(SIGMA / math.sqrt(STEPS) * rng.gauss(0.0, 1.0))
+                path.append(price)
+            if regular:
+                x = (m + BAR_MIN / 2 - (CME_RTH_START + CME_RTH_END) / 2) / ((CME_RTH_END - CME_RTH_START) / 2)
+                v = 1000.0 * (1.0 + 2.0 * x * x) * math.exp(0.3 * rng.gauss(0.0, 1.0))
+            else:
+                v = 150.0 * math.exp(0.5 * rng.gauss(0.0, 1.0))
+            bars.append(Bar(d * 1440 + m, o, max(path), min(path), price, v, regular, day=d))
     return bars
 
 
@@ -156,21 +190,26 @@ def indicator(bars, name):
     # VWAP of hlc3, restarted on the first bar of each day of this request (session.isfirstbar).
     out, pv, vol, day = [], 0.0, 0.0, None
     for b in bars:
-        if b.t // 1440 != day:
-            day, pv, vol = b.t // 1440, 0.0, 0.0
+        if b.day != day:
+            day, pv, vol = b.day, 0.0, 0.0
         pv += (b.h + b.l + b.c) / 3 * b.v
         vol += b.v
         out.append(pv / vol if vol > 0 else None)
     return out
 
 
-def request(bars, name):
-    """One request: per bar (time, value, close, open time of the day's regular session)."""
+def request(bars, name, open_rule="isfirstbar_regular"):
+    """One request: per bar (time, value, close, open time of the day's session).
+
+    open_rule: "isfirstbar_regular" marks the first regular bar of each trading day (the default mode);
+    "isfirstbar" marks the first bar of each trading day of this request (the CME RTH mode); "never" is
+    session.isfirstbar_regular under a subsession, which the manual says is always false.
+    """
     vals = indicator(bars, name)
-    out, reg_open = [], None
+    out, reg_open, open_day = [], None, None
     for b, v in zip(bars, vals):
-        if b.regular and (reg_open is None or b.t // 1440 != reg_open // 1440):
-            reg_open = b.t  # the first regular bar of the day (session.isfirstbar_regular)
+        if open_rule != "never" and b.day != open_day and (open_rule == "isfirstbar" or b.regular):
+            reg_open, open_day = b.t, b.day
         out.append((b.t, v, b.c, reg_open))
     return out
 
@@ -195,9 +234,9 @@ def side(name, c, v):
     return 1 if c > v else -1 if c < v else 0
 
 
-def ledger(chart, rth_bars, eth_bars, name):
+def ledger(chart, rth_bars, eth_bars, name, open_rule="isfirstbar_regular"):
     """What the Pine script counts on the chart's confirmed bars."""
-    r_on = merge(chart, request(rth_bars, name))
+    r_on = merge(chart, request(rth_bars, name, open_rule))
     e_on = merge(chart, request(eth_bars, name))
     led = {"data": 0, "eth_only": 0, "times_differ": 0, "other": 0, "n": [0, 0], "sum": [0.0, 0.0], "dis": [0, 0],
            "max": 0.0, "max_t": None, "max_first": False, "last": None, "rows": []}
@@ -374,6 +413,44 @@ def main():
               led["n"] == [0, 0] and led["times_differ"] > 0)
     print()
 
+    print("(e) CME group futures, Central Time, ETH chart (the default on futures)")
+    cme = make_cme_days(SEED)
+    cme_rth = [b for b in cme if b.regular]
+    cme_ext_n = len(cme) - len(cme_rth)
+    # Default mode: the regular request returns the default session, the full one, so its first regular bar of the
+    # day is the 17:00 bar, the first bar of the trading day.
+    print("  Default mode: the regular request returns the default session, the full one, like the extended request")
+    default_mode = {name: ledger(cme, cme, cme, name, "isfirstbar") for name in INDICATORS}
+    show("EMA", default_mode["EMA"])
+    print("  CME RTH mode: the regular request returns the us_regular subsession")
+    cme_mode = {}
+    for name in INDICATORS:
+        cme_mode[name] = ledger(cme, cme_rth, cme, name, "isfirstbar")
+        show(name, cme_mode[name])
+    print()
+    for name in INDICATORS:
+        check(f"(e) default mode {name}: identical on every compared bar (the case for the futures hint)",
+              default_mode[name]["max"] == 0 and default_mode[name]["n"][0] + default_mode[name]["n"][1] > 0)
+    for name in INDICATORS:
+        led = cme_mode[name]
+        identities(name, led, "(e) CME RTH mode")
+        m0, m1 = led["sum"][0] / led["n"][0], led["sum"][1] / led["n"][1]
+        mins = [t % 1440 for t, _, _, _ in led["rows"]]
+        first = [r for r in led["rows"] if r[3] == 0]
+        check(f"(e) CME RTH mode {name}: drift exists, first-hour mean above the rest ({fmt_abs(name, m0)} vs "
+              f"{fmt_abs(name, m1)}), largest on a first-hour bar", led["max"] > 0 and m0 > m1 and led["max_first"])
+        check(f"(e) CME RTH mode {name}: every compared bar opens 08:30-15:00, the first hour is 08:30-09:15, and ETH "
+              f"only = the {cme_ext_n:,} bars outside RTH",
+              all(CME_RTH_START <= m < CME_RTH_END for m in mins)
+              and all(CME_RTH_START <= t % 1440 < CME_RTH_START + FIRST_HOUR for t, _, _, _ in first)
+              and len(first) == sum(1 for m in mins if m < CME_RTH_START + FIRST_HOUR)
+              and led["eth_only"] == cme_ext_n)
+    never = ledger(cme, cme_rth, cme, "EMA", "never")
+    check("(e) with session.isfirstbar_regular (always false under a subsession) no bar would be in the first hour, "
+          f"which is why the CME RTH mode uses session.isfirstbar (first hour {never['n'][0]} vs "
+          f"{cme_mode['EMA']['n'][0]:,})", never["n"][0] == 0 and cme_mode["EMA"]["n"][0] == 4 * DAYS)
+    print()
+
     # The same checks of (a) on 20 other seeds, as one line per indicator.
     print("Across 20 other seeds (1-20), ETH chart:")
     seeds = [make_days(s) for s in range(1, 21)]
@@ -389,7 +466,8 @@ def main():
 
     print("Expected sign: with extended bars every indicator drifts, most in the first hour of the regular session, "
           "and the SMA drift vanishes once its window holds only the day's regular bars; without extended bars the "
-          "drift is zero; with no shared bar time nothing is compared.")
+          "drift is zero; with no shared bar time nothing is compared; on CME futures the default mode is identical "
+          "and the CME RTH mode drifts most in the first hour after 08:30.")
     print(f"{len(FAILURES)} check(s) failed." if FAILURES else "All checks PASS.")
     return 1 if FAILURES else 0
 
