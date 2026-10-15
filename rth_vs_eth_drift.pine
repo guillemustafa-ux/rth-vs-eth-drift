@@ -3,13 +3,14 @@ indicator("RTH vs ETH: How Far Your Indicator Moves with the Session", shorttitl
 
 // RTH vs ETH Indicator Drift
 // 1) Requests the chart symbol twice on the chart timeframe: once with its regular session,
-//    ticker.modify(syminfo.tickerid, session.regular), and once with its extended session, session.extended.
-//    Both requests use gaps = barmerge.gaps_on, so each returns na on the chart bars where its session printed
-//    no new bar, and lookahead = barmerge.lookahead_off.
+//    ticker.modify(syminfo.tickerid, session.regular) or, in the CME RTH mode, the "us_regular" subsession of
+//    CME group futures, and once with its extended session, session.extended. Both requests use
+//    gaps = barmerge.gaps_on, so each returns na on the chart bars where its session printed no new bar, and
+//    lookahead = barmerge.lookahead_off.
 // 2) The selected indicator (SMA, EMA, RSI, ATR or a session VWAP) is computed inside each request, on that
 //    session's own bars: the extended request has the pre- and post-market bars in its history, the regular
-//    one does not. Each request returns its bar time, the indicator value, its close and the open time of the
-//    day's regular session.
+//    one does not. Each request returns its bar time, the indicator value and its close; the regular one also
+//    returns the open time of its day's session.
 // 3) On every confirmed chart bar where both requests printed a bar with the same time (the regular bars), the
 //    two values are compared: |ETH - RTH| as a percentage of the close (in points for the RSI), and whether the
 //    signal differs (close above or below the line, or the RSI zone). The counts are split into the first hour
@@ -20,6 +21,7 @@ indicator("RTH vs ETH: How Far Your Indicator Moves with the Session", shorttitl
 indSel = input.string("EMA", "Indicator", options = ["SMA", "EMA", "RSI", "ATR", "VWAP"], group = "Indicator", tooltip = "Computed inside each request on that session's own bars. SMA and EMA of the close, RSI of the close, ATR (the RMA of the true range), VWAP of hlc3 that restarts on the first bar of each request's session.")
 maLen = input.int(20, "Length (SMA, EMA, ATR)", minval = 2, group = "Indicator", tooltip = "Bars in the SMA, EMA and ATR. Each request counts its own bars, so in the regular request the window skips the pre- and post-market bars.")
 rsiLen = input.int(14, "RSI length", minval = 2, group = "Indicator", tooltip = "Length of ta.rsi(close, length). The RSI signal is its zone: above 70, below 30, or 30 to 70.")
+rthMode = input.string("Default (session.regular)", "Regular session", options = ["Default (session.regular)", "CME RTH (us_regular)"], group = "Sessions", tooltip = "Session of the regular request. Default: the instrument's default session, regular trading hours on US stocks. CME RTH: the us_regular subsession, 08:30-15:15 CT, for futures from COMEX, CME, NYMEX and CBOT, whose default session is the full electronic one. The extended request uses session.extended in both modes.")
 
 tablePos = input.string("Bottom right", "Table position", options = ["Top right", "Bottom right", "Top left", "Bottom left"], group = "Display")
 textSize = input.string("Small", "Table text size", options = ["Tiny", "Small", "Normal"], group = "Display")
@@ -34,6 +36,7 @@ bool measurable = intraday and standard
 
 bool isRsi = indSel == "RSI"
 bool isAtr = indSel == "ATR"
+bool cmeRth = rthMode == "CME RTH (us_regular)"
 
 // Both requests are built from the same ticker id with the same call, so they differ only in the session. The
 // reference says an adjustment that is not given takes the instrument's default, so on a dividend-adjusted
@@ -42,14 +45,18 @@ bool isAtr = indSel == "ATR"
 // a standard chart, where nothing is measured, ticker.standard strips the chart-type modifier first so the
 // requests stay valid.
 string baseId = standard ? syminfo.tickerid : ticker.standard(syminfo.tickerid)
-string rthId = ticker.modify(baseId, session.regular)
+// The manual says a session name such as "us_regular" can be passed to ticker.modify's session, and that a
+// named session the symbol lacks falls back to its default session. CME group futures name their sessions
+// "regular" (the full electronic session, their default) and "us_regular" (RTH), so session.extended falls
+// back to the full session there.
+string rthId = ticker.modify(baseId, cmeRth ? "us_regular" : session.regular)
 string ethId = ticker.modify(baseId, session.extended)
 
 // Runs inside each request, on that session's bars. All five indicators are computed on every bar, so their
 // history is continuous; the input picks which one is returned. The VWAP restarts where session.isfirstbar is
-// true: the first regular bar in the regular request, the first pre-market bar in the extended one. The open
-// time of the day's regular session comes from session.isfirstbar_regular.
-sessionCalc() =>
+// true: the first bar of the requested session's day, so the first regular bar in the regular request and the
+// first pre-market bar in the extended one.
+indCalc() =>
     float vSma = ta.sma(close, maLen)
     float vEma = ta.ema(close, maLen)
     float vRsi = ta.rsi(close, rsiLen)
@@ -61,15 +68,23 @@ sessionCalc() =>
         "RSI" => vRsi
         "ATR" => vAtr
         => vVwap
+    [time, v, close]
+
+// The regular request also returns the open time of its day's session. session.isfirstbar_regular marks it in
+// the default mode; under a subsession it is always false (manual), so the CME RTH mode uses session.isfirstbar,
+// the first bar of the requested session's day.
+regCalc() =>
+    [t, v, c] = indCalc()
+    bool firstBar = cmeRth ? session.isfirstbar : session.isfirstbar_regular
     var int regOpen = int(na)
-    if session.isfirstbar_regular
+    if firstBar
         regOpen := time
-    [time, v, close, regOpen]
+    [t, v, c, regOpen]
 
 // Two calls at global scope, as Pine requires. gaps_on: a value appears only on the chart bar where it first
 // becomes available, na elsewhere; on an extended chart the regular request is na on pre- and post-market bars.
-[rT, rV, rC, rOpen] = request.security(rthId, timeframe.period, sessionCalc(), gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off)
-[eT, eV, eC, eOpen] = request.security(ethId, timeframe.period, sessionCalc(), gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off)
+[rT, rV, rC, rOpen] = request.security(rthId, timeframe.period, regCalc(), gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off)
+[eT, eV, eC] = request.security(ethId, timeframe.period, indCalc(), gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off)
 
 // Signal side of a value: for the RSI its zone (1 above 70, -1 below 30, 0 between); for a line, the close
 // against it (1 above, -1 below, 0 on it). The ATR has no side.
@@ -223,12 +238,13 @@ if barstate.islast
         int d1 = array.get(nDis, 1)
         float s0 = array.get(sumAbs, 0)
         float s1 = array.get(sumAbs, 1)
-        // Both requests returned the same value on every compared bar: the symbol has one session in
-        // TradingView's data, and the table shows a note instead of differences.
+        // Both requests returned the same value on every compared bar: the table shows a note instead of
+        // differences, with a hint on futures.
         bool identical = nAll > 0 and maxAbs == 0
+        string identNote = "Identical on every compared bar: the two requests returned the same values, so the session changes nothing here." + (cmeRth ? " This symbol may have no us_regular session; the request then uses its default one." : syminfo.type == "futures" ? " On CME group futures set Regular session to CME RTH." : "")
         string unit = isRsi ? "RSI points" : "% of close"
-        string note = nData == 0 ? "No bar from either request yet." : nAll == 0 and nTimeDiff > 0 ? "No bar with the same time in both requests: the regular bars start off this timeframe's grid. Try a shorter timeframe." : nAll == 0 ? "No compared bar yet: where the times match, a value is still na (warm-up, or no volume for the VWAP)." : identical ? "Identical on every compared bar: this symbol has one session in TradingView's data, so the session changes nothing here." : "ETH - RTH, positive when the extended value is higher. First hour: regular bars that open less than 60 min after the regular open."
-        setCell(0, 0, ticker.standard(syminfo.tickerid) + " · " + timeframe.period + " · " + indName + " · chart session " + syminfo.session + " · " + str.tostring(nData, "#,##0") + " bars with data", hdrBg, text.align_left)
+        string note = nData == 0 ? "No bar from either request yet." : nAll == 0 and nTimeDiff > 0 ? "No bar with the same time in both requests: the regular bars start off this timeframe's grid. Try a shorter timeframe." : nAll == 0 ? "No compared bar yet: where the times match, a value is still na (warm-up, or no volume for the VWAP)." : identical ? identNote : "ETH - RTH, positive when the extended value is higher. First hour: regular bars that open less than 60 min after the regular open."
+        setCell(0, 0, ticker.standard(syminfo.tickerid) + " · " + timeframe.period + " · " + indName + " · RTH " + (cmeRth ? "us_regular" : "session.regular") + " · chart session " + syminfo.session + " · " + str.tostring(nData, "#,##0") + " bars with data", hdrBg, text.align_left)
         setCell(0, 1, "Bars compared", na, text.align_left)
         setCell(1, 1, "all " + str.tostring(nAll, "#,##0"))
         setCell(2, 1, "first hour " + str.tostring(n0, "#,##0"))
