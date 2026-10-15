@@ -1,0 +1,272 @@
+//@version=6
+indicator("RTH vs ETH: How Far Your Indicator Moves with the Session", shorttitle = "RTH-VS-ETH", overlay = true, behind_chart = false)
+
+// RTH vs ETH Indicator Drift
+// 1) Requests the chart symbol twice on the chart timeframe: once with its regular session,
+//    ticker.modify(syminfo.tickerid, session.regular), and once with its extended session, session.extended.
+//    Both requests use gaps = barmerge.gaps_on, so each returns na on the chart bars where its session printed
+//    no new bar, and lookahead = barmerge.lookahead_off.
+// 2) The selected indicator (SMA, EMA, RSI, ATR or a session VWAP) is computed inside each request, on that
+//    session's own bars: the extended request has the pre- and post-market bars in its history, the regular
+//    one does not. Each request returns its bar time, the indicator value, its close and the open time of the
+//    day's regular session.
+// 3) On every confirmed chart bar where both requests printed a bar with the same time (the regular bars), the
+//    two values are compared: |ETH - RTH| as a percentage of the close (in points for the RSI), and whether the
+//    signal differs (close above or below the line, or the RSI zone). The counts are split into the first hour
+//    of the regular session and the rest.
+// The result is a table of counts for this symbol on this chart, not a rule.
+
+// ───────────────────────── Inputs ─────────────────────────
+indSel = input.string("EMA", "Indicator", options = ["SMA", "EMA", "RSI", "ATR", "VWAP"], group = "Indicator", tooltip = "Computed inside each request on that session's own bars. SMA and EMA of the close, RSI of the close, ATR (the RMA of the true range), VWAP of hlc3 that restarts on the first bar of each request's session.")
+maLen = input.int(20, "Length (SMA, EMA, ATR)", minval = 1, group = "Indicator", tooltip = "Bars in the SMA, EMA and ATR. Each request counts its own bars, so in the regular request the window skips the pre- and post-market bars.")
+rsiLen = input.int(14, "RSI length", minval = 2, group = "Indicator", tooltip = "Length of ta.rsi(close, length). The RSI signal is its zone: above 70, below 30, or 30 to 70.")
+
+tablePos = input.string("Bottom right", "Table position", options = ["Top right", "Bottom right", "Top left", "Bottom left"], group = "Display")
+textSize = input.string("Small", "Table text size", options = ["Tiny", "Small", "Normal"], group = "Display")
+
+// ───────────────────────── Requests ─────────────────────────
+// Intraday bars of a standard chart only: daily and higher bars have no session split, and the bars of
+// Heikin Ashi, Renko and the other non-standard types are not the session's bars. Elsewhere the table says so
+// and nothing is counted.
+bool intraday = timeframe.isintraday
+bool standard = chart.is_standard
+bool measurable = intraday and standard
+
+bool isRsi = indSel == "RSI"
+bool isAtr = indSel == "ATR"
+
+// Both requests are built from the same ticker id with the same call, so they differ only in the session. The
+// reference says an adjustment that is not given takes the instrument's default, so on a dividend-adjusted
+// chart these values may differ from the chart's own; the comparison between the two requests is unaffected.
+// The ticker id is used as is on a standard chart (ticker.standard would also strip its other settings); off
+// a standard chart, where nothing is measured, ticker.standard strips the chart-type modifier first so the
+// requests stay valid.
+string baseId = standard ? syminfo.tickerid : ticker.standard(syminfo.tickerid)
+string rthId = ticker.modify(baseId, session.regular)
+string ethId = ticker.modify(baseId, session.extended)
+
+// Runs inside each request, on that session's bars. All five indicators are computed on every bar, so their
+// history is continuous; the input picks which one is returned. The VWAP restarts where session.isfirstbar is
+// true: the first regular bar in the regular request, the first pre-market bar in the extended one. The open
+// time of the day's regular session comes from session.isfirstbar_regular.
+sessionCalc() =>
+    float vSma = ta.sma(close, maLen)
+    float vEma = ta.ema(close, maLen)
+    float vRsi = ta.rsi(close, rsiLen)
+    float vAtr = ta.atr(maLen)
+    float vVwap = ta.vwap(hlc3, session.isfirstbar)
+    float v = switch indSel
+        "SMA" => vSma
+        "EMA" => vEma
+        "RSI" => vRsi
+        "ATR" => vAtr
+        => vVwap
+    var int regOpen = int(na)
+    if session.isfirstbar_regular
+        regOpen := time
+    [time, v, close, regOpen]
+
+// Two calls at global scope, as Pine requires. gaps_on: a value appears only on the chart bar where it first
+// becomes available, na elsewhere; on an extended chart the regular request is na on pre- and post-market bars.
+[rT, rV, rC, rOpen] = request.security(rthId, timeframe.period, sessionCalc(), gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off)
+[eT, eV, eC, eOpen] = request.security(ethId, timeframe.period, sessionCalc(), gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off)
+
+// Signal side of a value: for the RSI its zone (1 above 70, -1 below 30, 0 between); for a line, the close
+// against it (1 above, -1 below, 0 on it). The ATR has no side.
+sideOf(float c, float v) =>
+    isRsi ? (v > 70 ? 1 : v < 30 ? -1 : 0) : (c > v ? 1 : c < v ? -1 : 0)
+
+// ───────────────────────── Ledger state ─────────────────────────
+// Chart bars where at least one request printed, and the ones that were not compared: the extended request
+// only, both with different times, and the rest (the regular request only, or a value still na).
+var int nData = 0
+var int nEthOnly = 0
+var int nTimeDiff = 0
+var int nOther = 0
+// Compared bars per part (index 0 the first hour of the regular session, 1 the rest): count, sum of
+// |ETH - RTH| and bars where the signal side differs.
+var array<int> nCmp = array.new<int>(2, 0)
+var array<float> sumAbs = array.new<float>(2, 0.0)
+var array<int> nDis = array.new<int>(2, 0)
+// Largest |ETH - RTH|, its bar time and part, and the last compared bar.
+var float maxAbs = 0.0
+var int maxTime = int(na)
+var bool maxFirst = false
+var int lastTime = int(na)
+var float lastR = float(na)
+var float lastE = float(na)
+var float lastDiff = float(na)
+var int lastSideR = int(na)
+var int lastSideE = int(na)
+
+// ───────────────────────── Ledger update ─────────────────────────
+// Only confirmed bars update the ledger, so a realtime bar never counts twice and no count changes after a
+// bar has closed. A bar is compared only when both requests printed with the same bar time and both values,
+// both closes and (for a percentage) a non-zero close exist.
+if barstate.isconfirmed and measurable
+    bool rHas = not na(rT)
+    bool eHas = not na(eT)
+    if rHas or eHas
+        nData += 1
+        if rHas and eHas and rT == eT
+            bool valid = not na(rV) and not na(eV) and not na(rC) and not na(eC) and (isRsi or rC != 0)
+            if valid
+                // ETH - RTH in RSI points, or as a percentage of the regular request's close.
+                float diff = isRsi ? eV - rV : (eV - rV) / math.abs(rC) * 100
+                float ad = math.abs(diff)
+                // First hour: the bar opens less than 60 minutes after the day's regular open.
+                int part = not na(rOpen) and rT - rOpen < 3600000 ? 0 : 1
+                int sR = sideOf(rC, rV)
+                int sE = sideOf(eC, eV)
+                array.set(nCmp, part, array.get(nCmp, part) + 1)
+                array.set(sumAbs, part, array.get(sumAbs, part) + ad)
+                if not isAtr and sR != sE
+                    array.set(nDis, part, array.get(nDis, part) + 1)
+                if ad > maxAbs
+                    maxAbs := ad
+                    maxTime := rT
+                    maxFirst := part == 0
+                lastTime := rT
+                lastR := rV
+                lastE := eV
+                lastDiff := diff
+                lastSideR := sR
+                lastSideE := sE
+            else
+                nOther += 1
+        else if eHas and not rHas
+            nEthOnly += 1
+        else if rHas and eHas
+            nTimeDiff += 1
+        else
+            nOther += 1
+
+// ───────────────────────── Table ─────────────────────────
+tPos = switch tablePos
+    "Top right" => position.top_right
+    "Bottom right" => position.bottom_right
+    "Top left" => position.top_left
+    => position.bottom_left
+
+tSize = switch textSize
+    "Tiny" => size.tiny
+    "Normal" => size.normal
+    => size.small
+
+// Four columns: the row names and up to three values. Ten rows: header, seven measures, note, footer.
+var table tbl = table.new(tPos, 4, 10, border_width = 1)
+
+// Opaque cell colors blended from the chart background, so candles do not show through the table
+// on a light or a dark theme.
+cellBg = color.from_gradient(0.12, 0.0, 1.0, chart.bg_color, color.gray)
+hdrBg = color.from_gradient(0.30, 0.0, 1.0, chart.bg_color, color.gray)
+
+setCell(int col, int row, string txt, color bg = na, string align = text.align_center) =>
+    table.cell(tbl, col, row, txt, text_color = chart.fg_color, text_size = tSize, text_halign = align, bgcolor = na(bg) ? cellBg : bg)
+
+// "0.123%" of the close, or "1.23 pts" for the RSI, "n/a" when there is none.
+fmtAbs(float v) =>
+    na(v) ? "n/a" : isRsi ? str.tostring(v, "0.00") + " pts" : str.tostring(v, "0.000") + "%"
+
+// The same with a "+" in front of a positive value.
+fmtSigned(float v) =>
+    na(v) ? "n/a" : (v > 0 ? "+" : "") + fmtAbs(v)
+
+// "12.3%" from a count and its total, "n/a" when the total is 0.
+fmtShare(int k, int n) =>
+    n > 0 ? str.tostring(float(k) / n * 100, "0.0") + "%" : "n/a"
+
+// An indicator value: two decimals for the RSI, the symbol's tick for the price-scale ones.
+fmtVal(float v) =>
+    na(v) ? "n/a" : isRsi ? str.tostring(v, "0.00") : str.tostring(v, format.mintick)
+
+// The bar's open time in the chart symbol's exchange time, "n/a" when there is none.
+fmtTime(int t) =>
+    na(t) ? "n/a" : str.format_time(t, "yyyy-MM-dd HH:mm", syminfo.timezone)
+
+// The signal side as text.
+sideTxt(int s) =>
+    if na(s)
+        "n/a"
+    else if isAtr
+        "no side (ATR)"
+    else if isRsi
+        s == 1 ? "above 70" : s == -1 ? "below 30" : "30 to 70"
+    else
+        s == 1 ? "close above" : s == -1 ? "close below" : "close on line"
+
+// sum / n, na when n is 0.
+meanOf(float s, int n) =>
+    n > 0 ? s / n : float(na)
+
+string indName = switch indSel
+    "SMA" => "SMA " + str.tostring(maLen)
+    "EMA" => "EMA " + str.tostring(maLen)
+    "RSI" => "RSI " + str.tostring(rsiLen)
+    "ATR" => "ATR " + str.tostring(maLen)
+    => "VWAP hlc3, session anchor"
+
+// Merged rows are merged once: merging cells that are already merged on every realtime tick is avoided.
+var bool merged = false
+
+if barstate.islast
+    if not measurable
+        setCell(0, 0, not intraday ? "Use an intraday chart: daily and higher bars have no regular and extended split" : "Use a standard chart (bars, candles, line): the bars of this chart type are not the session's bars", hdrBg, text.align_left)
+        for c = 1 to 3
+            setCell(c, 0, "", hdrBg)
+        if not merged
+            table.merge_cells(tbl, 0, 0, 3, 0)
+            merged := true
+    else
+        int n0 = array.get(nCmp, 0)
+        int n1 = array.get(nCmp, 1)
+        int nAll = n0 + n1
+        int d0 = array.get(nDis, 0)
+        int d1 = array.get(nDis, 1)
+        float s0 = array.get(sumAbs, 0)
+        float s1 = array.get(sumAbs, 1)
+        // Both requests returned the same value on every compared bar: the symbol has one session in
+        // TradingView's data, and the table shows a note instead of differences.
+        bool identical = nAll > 0 and maxAbs == 0
+        string unit = isRsi ? "RSI points" : "% of close"
+        string note = nData == 0 ? "No bar from either request yet." : nAll == 0 and nTimeDiff > 0 ? "No bar with the same time in both requests: the regular bars start off this timeframe's grid. Try a shorter timeframe." : nAll == 0 ? "No compared bar yet: where the times match, a value is still na (warm-up, or no volume for the VWAP)." : identical ? "Identical on every compared bar: this symbol has one session in TradingView's data, so the session changes nothing here." : "ETH - RTH, positive when the extended value is higher. First hour: regular bars that open less than 60 min after the regular open."
+        setCell(0, 0, ticker.standard(syminfo.tickerid) + " · " + timeframe.period + " · " + indName + " · chart session " + syminfo.session + " · " + str.tostring(nData, "#,##0") + " bars with data", hdrBg, text.align_left)
+        setCell(0, 1, "Bars compared", na, text.align_left)
+        setCell(1, 1, "all " + str.tostring(nAll, "#,##0"))
+        setCell(2, 1, "first hour " + str.tostring(n0, "#,##0"))
+        setCell(3, 1, "rest " + str.tostring(n1, "#,##0"))
+        setCell(0, 2, "Mean |ETH - RTH|, " + unit, na, text.align_left)
+        setCell(1, 2, identical ? "identical" : "all " + fmtAbs(meanOf(s0 + s1, nAll)))
+        setCell(2, 2, identical ? "identical" : "first hour " + fmtAbs(meanOf(s0, n0)))
+        setCell(3, 2, identical ? "identical" : "rest " + fmtAbs(meanOf(s1, n1)))
+        setCell(0, 3, "Signal disagreement", na, text.align_left)
+        setCell(1, 3, isAtr ? "n/a for ATR" : identical ? "identical" : "all " + fmtShare(d0 + d1, nAll))
+        setCell(2, 3, isAtr ? "n/a for ATR" : identical ? "identical" : "first hour " + fmtShare(d0, n0))
+        setCell(3, 3, isAtr ? "n/a for ATR" : identical ? "identical" : "rest " + fmtShare(d1, n1))
+        setCell(0, 4, "Largest |ETH - RTH|", na, text.align_left)
+        setCell(1, 4, identical ? "identical" : nAll > 0 ? fmtAbs(maxAbs) : "n/a")
+        setCell(2, 4, identical or nAll == 0 ? "" : "bar " + fmtTime(maxTime))
+        setCell(3, 4, identical or nAll == 0 ? "" : maxFirst ? "first hour" : "rest")
+        setCell(0, 5, "Not compared", na, text.align_left)
+        setCell(1, 5, "ETH only " + str.tostring(nEthOnly, "#,##0"))
+        setCell(2, 5, "times differ " + str.tostring(nTimeDiff, "#,##0"))
+        setCell(3, 5, "other " + str.tostring(nOther, "#,##0"))
+        setCell(0, 6, "Last compared bar", na, text.align_left)
+        setCell(1, 6, "bar " + fmtTime(lastTime))
+        setCell(2, 6, "RTH " + fmtVal(lastR))
+        setCell(3, 6, "ETH " + fmtVal(lastE))
+        setCell(0, 7, "Last difference", na, text.align_left)
+        setCell(1, 7, identical ? "identical" : fmtSigned(lastDiff))
+        setCell(2, 7, "RTH " + sideTxt(lastSideR))
+        setCell(3, 7, "ETH " + sideTxt(lastSideE))
+        setCell(0, 8, note, hdrBg, text.align_left)
+        setCell(0, 9, "Counts on confirmed bars. Not advice. Dates in the chart symbol's exchange time · " + syminfo.timezone, hdrBg, text.align_left)
+        for c = 1 to 3
+            setCell(c, 0, "", hdrBg)
+            setCell(c, 8, "", hdrBg)
+            setCell(c, 9, "", hdrBg)
+        if not merged
+            table.merge_cells(tbl, 0, 0, 3, 0)
+            table.merge_cells(tbl, 0, 8, 3, 8)
+            table.merge_cells(tbl, 0, 9, 3, 9)
+            merged := true
