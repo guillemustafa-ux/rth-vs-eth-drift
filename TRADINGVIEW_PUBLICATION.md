@@ -36,7 +36,7 @@ Last compared bar and Last difference: the bar time, both values, ETH minus RTH 
 Note: identical values, why nothing was compared, or how to read the sign.
 
 LIMITATIONS
-- Two requests: regular (or CME RTH) and extended; the overnight session and other subsessions are not requested. On CME futures the default mode shows the identical note; without "us_regular" the CME RTH mode falls back to the default session.
+- Two requests: regular (or CME RTH) and extended; the overnight session and other subsessions are not requested. On CME futures the default mode is expected to show the identical note; without "us_regular" the CME RTH mode falls back to the default session.
 - The drift depends on the indicator and its length: the SMA difference vanishes once its window holds only the day's regular bars, the EMA, RSI and ATR carry it longer, and the extended VWAP carries the pre-market volume all day.
 - The requests take the instrument's default adjustment, which may differ from a dividend-adjusted chart.
 - The RSI zones and the 60 minute first hour are fixed.
@@ -55,7 +55,7 @@ The chart shows NASDAQ:AAPL on the 15 minute timeframe with the default settings
 - [ ] Control: set the timeframe to 1 hour. Expected: bars compared 0, "times differ" above 0, and the note "No bar with the same time in both requests". Set it to 1D. Expected: the note "Use an intraday chart". Set it back to 15 minutes.
 - [ ] Control: open BINANCE:BTCUSDT on 15 minutes. Expected: "identical" in the difference rows and the note "Identical on every compared bar: the two requests returned the same values".
 - [ ] Control, MANDATORY before Publish: open CME_MINI:ES1! on 15 minutes with extended hours on (the default on futures).
-  - Regular session Default. Expected: "identical" in the difference rows and the note ending "On CME group futures set Regular session to CME RTH."
+  - Regular session Default. Expected: "identical" in the difference rows and the note ending "On CME group futures set Regular session to CME RTH." If it is not identical, change the LIMITATIONS sentence before Publish.
   - Regular session CME RTH (us_regular). Expected: the header reads "RTH us_regular"; the compared bars open from 08:30 to 15:00 CT, which is 09:30 to 16:00 New York (RTH ends at 15:15 CT, 16:15 New York), in the exchange time the footer names; the first hour holds the 08:30-09:15 bars, 4 of the 27 RTH bars a day, so "first hour" is about 15% of "all"; "ETH only" is above 0; the mean and the largest |ETH - RTH| are not zero, the largest most likely on a first-hour bar (as in the simulation).
   - Hand check: turn extended hours off (the chart's RTH) and read the built-in EMA 20 at the "Last compared bar" time; it should match "RTH".
   - If the CME RTH mode still shows "identical", or "first hour" is 0, the session did not apply: stop and report it, do not publish. Otherwise set Regular session back to Default and go back to NASDAQ:AAPL.
