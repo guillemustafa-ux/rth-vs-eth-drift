@@ -18,7 +18,7 @@ indicator("RTH vs ETH: How Far Your Indicator Moves with the Session", shorttitl
 
 // ───────────────────────── Inputs ─────────────────────────
 indSel = input.string("EMA", "Indicator", options = ["SMA", "EMA", "RSI", "ATR", "VWAP"], group = "Indicator", tooltip = "Computed inside each request on that session's own bars. SMA and EMA of the close, RSI of the close, ATR (the RMA of the true range), VWAP of hlc3 that restarts on the first bar of each request's session.")
-maLen = input.int(20, "Length (SMA, EMA, ATR)", minval = 1, group = "Indicator", tooltip = "Bars in the SMA, EMA and ATR. Each request counts its own bars, so in the regular request the window skips the pre- and post-market bars.")
+maLen = input.int(20, "Length (SMA, EMA, ATR)", minval = 2, group = "Indicator", tooltip = "Bars in the SMA, EMA and ATR. Each request counts its own bars, so in the regular request the window skips the pre- and post-market bars.")
 rsiLen = input.int(14, "RSI length", minval = 2, group = "Indicator", tooltip = "Length of ta.rsi(close, length). The RSI signal is its zone: above 70, below 30, or 30 to 70.")
 
 tablePos = input.string("Bottom right", "Table position", options = ["Top right", "Bottom right", "Top left", "Bottom left"], group = "Display")
@@ -212,8 +212,6 @@ var bool merged = false
 if barstate.islast
     if not measurable
         setCell(0, 0, not intraday ? "Use an intraday chart: daily and higher bars have no regular and extended split" : "Use a standard chart (bars, candles, line): the bars of this chart type are not the session's bars", hdrBg, text.align_left)
-        for c = 1 to 3
-            setCell(c, 0, "", hdrBg)
         if not merged
             table.merge_cells(tbl, 0, 0, 3, 0)
             merged := true
@@ -252,7 +250,7 @@ if barstate.islast
         setCell(2, 5, "times differ " + str.tostring(nTimeDiff, "#,##0"))
         setCell(3, 5, "other " + str.tostring(nOther, "#,##0"))
         setCell(0, 6, "Last compared bar", na, text.align_left)
-        setCell(1, 6, "bar " + fmtTime(lastTime))
+        setCell(1, 6, na(lastTime) ? "n/a" : "bar " + fmtTime(lastTime))
         setCell(2, 6, "RTH " + fmtVal(lastR))
         setCell(3, 6, "ETH " + fmtVal(lastE))
         setCell(0, 7, "Last difference", na, text.align_left)
@@ -261,10 +259,6 @@ if barstate.islast
         setCell(3, 7, "ETH " + sideTxt(lastSideE))
         setCell(0, 8, note, hdrBg, text.align_left)
         setCell(0, 9, "Counts on confirmed bars. Not advice. Dates in the chart symbol's exchange time · " + syminfo.timezone, hdrBg, text.align_left)
-        for c = 1 to 3
-            setCell(c, 0, "", hdrBg)
-            setCell(c, 8, "", hdrBg)
-            setCell(c, 9, "", hdrBg)
         if not merged
             table.merge_cells(tbl, 0, 0, 3, 0)
             table.merge_cells(tbl, 0, 8, 3, 8)
