@@ -1,5 +1,5 @@
 //@version=6
-indicator("RTH vs ETH: How Far Your Indicator Moves with the Session", shorttitle = "RTH-VS-ETH", overlay = true, behind_chart = false)
+indicator("RTH vs ETH: How Far Your Indicator Drifts [GuilleMustafa]", shorttitle = "RTH-VS-ETH", overlay = true, behind_chart = false)
 
 // RTH vs ETH Indicator Drift
 // 1) Requests the chart symbol twice on the chart timeframe: once with its regular session,
