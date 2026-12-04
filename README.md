@@ -2,6 +2,8 @@
 
 Open-source TradingView indicator (Pine Script v6) that computes the same indicator twice for the chart symbol, once on its regular-session bars (RTH) and once on its extended-session bars (ETH, pre- and post-market included), and measures how far apart the two results are on the bars both sessions share, and how often they give a different signal, in the first hour of the regular session and after it. A CME RTH mode does the same for CME group futures, whose RTH is a subsession.
 
+Published on TradingView (2026-11-29): <https://www.tradingview.com/script/HB0sAfnh-RTH-vs-ETH-How-Far-Your-Indicator-Drifts-GuilleMustafa/>
+
 ## What it measures
 
 An EMA, an RSI or a VWAP on a US stock reads differently with extended hours on and off: with them on, the pre- and post-market bars are part of the indicator's history. A level, an alert or a backtest made with one setting is often read with the other. The indicator puts a number on the difference for one symbol, timeframe and indicator:
